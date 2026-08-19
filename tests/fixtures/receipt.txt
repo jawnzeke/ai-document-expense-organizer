@@ -1,0 +1,8 @@
+Riverside Cafe
+123 Main St
+
+Date: 08/15/2026
+Item: Coffee & pastry
+Total: $12.75
+
+Thank you for visiting!

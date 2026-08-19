@@ -1,0 +1,27 @@
+# Environment
+.env
+.venv/
+venv/
+
+# Gmail OAuth (V3) - never commit credentials or tokens
+credentials.json
+token.json
+
+# Gmail attachment dedup state (V3) - local generated state, not a secret,
+# but specific to one machine/environment and has no value in git
+gmail_state.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime data - documents dropped in for processing and generated output.
+# Keep the directories themselves (via .gitkeep) but ignore their contents.
+data/inbox/*
+!data/inbox/.gitkeep
+data/output/*
+!data/output/.gitkeep
+
+# OS
+.DS_Store

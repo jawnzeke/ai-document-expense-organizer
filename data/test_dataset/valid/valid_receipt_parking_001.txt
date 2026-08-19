@@ -1,0 +1,10 @@
+Downtown Parking Authority
+Lot 7 Receipt
+
+Entry: 08/15/2026 9:02 AM
+Exit: 08/15/2026 1:47 PM
+
+Duration: 4h 45m
+Rate: $3.00/hr
+
+Amount Charged: $14.25

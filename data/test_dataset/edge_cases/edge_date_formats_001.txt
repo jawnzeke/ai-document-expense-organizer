@@ -1,0 +1,8 @@
+GreenPath Landscaping
+Invoice
+
+Vendor: GreenPath Landscaping
+Invoice Date: 18-Aug-2026
+
+Lawn Care Service
+Amount Due: $150.00

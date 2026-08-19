@@ -1,0 +1,31 @@
+filename,expected_status,document_type,vendor,date,amount
+valid_invoice_plumbing_001.pdf,valid,invoice,Riverside Plumbing Co.,2026-08-18,486.00
+valid_invoice_office_supplies_001.txt,valid,invoice,Crestline Office Supplies,2026-08-12,214.85
+valid_invoice_construction_001.pdf,valid,invoice,Ironclad Construction Materials,2026-07-22,2250.00
+valid_invoice_software_001.pdf,valid,invoice,Northbridge Software Solutions,2026-08-01,349.00
+valid_invoice_equipment_rental_001.pdf,valid,invoice,Summit Equipment Rentals,2026-08-12,1350.00
+valid_invoice_cleaning_001.txt,valid,invoice,ShineBright Cleaning Services,2026-08-09,95.00
+valid_invoice_landscaping_001.pdf,valid,invoice,GreenPath Landscaping,2026-08-03,305.00
+valid_receipt_hardware_001.pdf,valid,receipt,Anchor Hardware,2026-08-14,31.85
+valid_receipt_restaurant_001.pdf,valid,receipt,The Copper Kettle Diner,2026-08-16,40.02
+valid_receipt_fuel_001.txt,valid,receipt,Highway Fuel Stop #42,2026-08-11,50.98
+valid_receipt_office_supplies_001.pdf,valid,receipt,Crestline Office Supplies,2026-08-13,86.39
+valid_receipt_parking_001.txt,valid,receipt,Downtown Parking Authority,2026-08-15,14.25
+valid_receipt_coffee_001.pdf,valid,receipt,Daily Grind Coffee Co.,2026-08-17,9.00
+valid_statement_vendor_001.pdf,valid,statement,Ironclad Construction Materials,2026-08-01,2250.00
+valid_statement_utility_001.pdf,valid,statement,Meridian Power & Light,2026-08-05,186.40
+valid_statement_service_account_001.txt,valid,statement,Northbridge Software Solutions,2026-08-01,349.00
+valid_statement_bank_001.pdf,valid,statement,Union Trust Business Bank,2026-08-10,25.00
+valid_statement_subscription_001.txt,valid,statement,CloudSync Pro Subscriptions,2026-08-02,588.00
+invalid_missing_amount_001.pdf,invalid,invoice,Crestline Office Supplies,2026-08-06,
+invalid_missing_date_001.txt,invalid,receipt,Anchor Hardware,,25.49
+invalid_missing_vendor_001.pdf,invalid,statement,,2026-08-10,142.00
+invalid_unusable_001.pdf,invalid,,,,
+invalid_empty_minimal_001.txt,invalid,,,,
+invalid_ambiguous_001.pdf,invalid,,,,
+edge_multiple_dates_001.pdf,valid,invoice,XYZ Services,2026-08-18,1321.00
+edge_multiple_amounts_001.pdf,valid,invoice,Ironclad Construction Materials,2026-08-14,1321.00
+edge_date_formats_001.txt,valid,invoice,GreenPath Landscaping,2026-08-18,150.00
+edge_messy_formatting_001.pdf,valid,receipt,Anchor Hardware,2026-08-09,27.53
+edge_vendor_ambiguity_001.txt,valid,other,Crestline Office Supplies,2026-08-12,214.85
+edge_very_messy_001.pdf,valid,invoice,Summit Equipment Rentals,2026-08-19,1350.00

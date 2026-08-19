@@ -1,0 +1,10 @@
+Highway Fuel Stop #42
+Pump 6 Receipt
+
+Date: 08/11/2026
+Fuel: Unleaded, 14.2 gal
+Price/gal: $3.59
+
+Total: $50.98
+
+Thank you for choosing Highway Fuel Stop.
