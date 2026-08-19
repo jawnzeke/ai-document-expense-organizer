@@ -90,6 +90,21 @@ class FakeGeminiClient:
         self.models = FakeGeminiModels(response_text)
 
 
+# V4: document_type/vendor/date/amount/category/confidence are all
+# required by validate_expense_data() now, so the canned Gemini response
+# has to include category/confidence or every "successful" extraction in
+# this file would start failing validation.
+VALID_GEMINI_RESPONSE = json.dumps(
+    {
+        "document_type": "invoice",
+        "vendor": "ABC Supplies",
+        "date": "2026-08-18",
+        "amount": 1847.29,
+        "category": "Software",
+        "confidence": 0.95,
+    }
+)
+
 MESSAGE_WITH_ONE_TXT_ATTACHMENT = {
     "id": "msg1",
     "internalDate": "0",
@@ -116,9 +131,7 @@ def test_fetch_and_process_downloads_attachment_and_runs_v2_pipeline(tmp_path):
         messages_by_id={"msg1": MESSAGE_WITH_ONE_TXT_ATTACHMENT},
         attachments_by_key={("msg1", "att1"): txt_bytes},
     )
-    gemini_client = FakeGeminiClient(
-        json.dumps({"document_type": "invoice", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 1847.29})
-    )
+    gemini_client = FakeGeminiClient(VALID_GEMINI_RESPONSE)
 
     fe.fetch_and_process(
         service=service, inbox_dir=inbox_dir, output_path=output_path, client=gemini_client, state_path=state_path
@@ -136,7 +149,11 @@ def test_fetch_and_process_downloads_attachment_and_runs_v2_pipeline(tmp_path):
     assert rows[0]["vendor"] == "ABC Supplies"
     assert rows[0]["amount"] == "1847.29"
 
-    # ...and (Phase 4) the email metadata rode along into the CSV row
+    # ...and (V4 Phase 1) the new expense fields made it into the CSV too
+    assert rows[0]["category"] == "Software"
+    assert rows[0]["confidence"] == "0.95"
+
+    # ...and (V3 Phase 4) the email metadata rode along into the CSV row
     assert rows[0]["email_sender"] == "billing@example.com"
     assert rows[0]["email_subject"] == "Invoice #1"
     assert rows[0]["email_received_at"] == "1970-01-01 00:00:00 UTC"
@@ -156,9 +173,7 @@ def test_fetch_and_process_skips_already_downloaded_attachment_on_second_run(tmp
         messages_by_id={"msg1": MESSAGE_WITH_ONE_TXT_ATTACHMENT},
         attachments_by_key={("msg1", "att1"): txt_bytes},
     )
-    gemini_client = FakeGeminiClient(
-        json.dumps({"document_type": "invoice", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 1847.29})
-    )
+    gemini_client = FakeGeminiClient(VALID_GEMINI_RESPONSE)
 
     # Run 1: downloads and processes the attachment.
     fe.fetch_and_process(

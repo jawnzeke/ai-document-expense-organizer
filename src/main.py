@@ -16,15 +16,45 @@ OUTPUT_PATH = Path("data/output/expenses.csv")
 
 DOCUMENT_TYPES = ("invoice", "receipt", "statement", "other")
 
+# V4: a controlled category list, same spirit as DOCUMENT_TYPES - Gemini
+# must pick one of these, never invent its own.
+CATEGORIES = (
+    "Software",
+    "Office Supplies",
+    "Fuel",
+    "Travel",
+    "Meals",
+    "Utilities",
+    "Equipment",
+    "Materials",
+    "Professional Services",
+    "Other",
+)
+
+# V4 Phase 3: a confidence below this is still valid data (it's already
+# in the 0.0-1.0 range checked by validate_expense_data), but not trusted
+# enough to accept silently - it gets written to the CSV flagged for
+# human review instead of being treated the same as a high-confidence
+# result. This is distinct from an *invalid* confidence (non-numeric or
+# outside 0.0-1.0), which is rejected outright and never written at all.
+REVIEW_CONFIDENCE_THRESHOLD = 0.7
+
 EXTRACTION_PROMPT = (
     "Extract the following fields from this document:\n"
     "- document_type: one of \"invoice\", \"receipt\", \"statement\", or \"other\"\n"
     "- vendor: the company or person who issued the document\n"
     "- date: the document's date, in YYYY-MM-DD format\n"
-    "- amount: the total dollar amount, as a number\n\n"
+    "- amount: the total dollar amount, as a number\n"
+    "- currency: the 3-letter currency code (e.g. \"USD\", \"EUR\"). If not stated, assume \"USD\".\n"
+    "- invoice_number: the invoice or receipt number, if present, otherwise null\n"
+    "- description: a short, few-word description of what the expense was for, otherwise null\n"
+    f"- category: one of {', '.join(CATEGORIES)} - choose the closest match, or \"Other\" if none fit\n"
+    "- confidence: a number from 0.0 to 1.0 for how confident you are in this extraction overall\n\n"
     "Respond with only JSON in the form "
-    '{{"document_type": "invoice", "vendor": "...", "date": "YYYY-MM-DD", "amount": 0.00}}. '
-    "If a field cannot be found, use null for that field. If the document doesn't "
+    '{{"document_type": "invoice", "vendor": "...", "date": "YYYY-MM-DD", "amount": 0.00, '
+    '"currency": "USD", "invoice_number": "...", "description": "...", "category": "Software", '
+    '"confidence": 0.9}}. '
+    "If a required value cannot be found, use null for that field. If the document doesn't "
     'clearly match invoice, receipt, or statement, use "other" for document_type.\n\n'
     "Document:\n{text}"
 )
@@ -65,7 +95,7 @@ def read_documents(inbox_dir: Path = INBOX_DIR) -> list[dict]:
 
 
 def extract_expense_data(text: str, client: genai.Client) -> dict | None:
-    """Ask Gemini to extract document_type, vendor, date, and amount as JSON."""
+    """Ask Gemini to extract the expense fields (see EXTRACTION_PROMPT) as JSON."""
     response = client.models.generate_content(
         model="gemini-3.6-flash",
         contents=EXTRACTION_PROMPT.format(text=text),
@@ -78,11 +108,17 @@ def extract_expense_data(text: str, client: genai.Client) -> dict | None:
 
 
 def validate_expense_data(data: dict | None) -> str | None:
-    """Return None if data is valid, otherwise a message describing why it isn't."""
+    """Return None if data is valid, otherwise a message describing why it isn't.
+
+    document_type/vendor/date/amount/category/confidence are required.
+    currency/invoice_number/description are optional (V4) - a document
+    without them (e.g. a receipt with no invoice number) can still be
+    valid; they're just written as blank in the CSV.
+    """
     if data is None:
         return "Could not parse a response from the model"
 
-    required_fields = ("document_type", "vendor", "date", "amount")
+    required_fields = ("document_type", "vendor", "date", "amount", "category", "confidence")
     if any(field not in data for field in required_fields):
         return "Response is missing required fields"
 
@@ -106,7 +142,23 @@ def validate_expense_data(data: dict | None) -> str | None:
     if isinstance(amount_value, bool) or not isinstance(amount_value, (int, float)):
         return "Could not extract a valid amount"
 
+    category = data.get("category")
+    if category not in CATEGORIES:
+        return f"Invalid category: {category!r}"
+
+    confidence = data.get("confidence")
+    if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+        return "Could not extract a valid confidence score"
+    if not (0.0 <= confidence <= 1.0):
+        return f"Confidence out of range: {confidence!r}"
+
     return None
+
+
+def needs_review(confidence: float) -> bool:
+    """Whether a (already-valid) confidence score is low enough to flag
+    the result for human review instead of accepting it outright."""
+    return confidence < REVIEW_CONFIDENCE_THRESHOLD
 
 
 def read_existing_results(output_path: Path = OUTPUT_PATH) -> list[dict]:
@@ -127,6 +179,12 @@ CSV_COLUMNS = (
     "vendor",
     "date",
     "amount",
+    "currency",
+    "invoice_number",
+    "description",
+    "category",
+    "confidence",
+    "review_status",
     "email_sender",
     "email_subject",
     "email_received_at",
@@ -178,6 +236,7 @@ def main(
         client = genai.Client()
     new_results = []
     success_count = 0
+    needs_review_count = 0
     skipped_count = 0
     failure_count = 0
 
@@ -210,7 +269,12 @@ def main(
             failure_count += 1
             continue
 
-        print(f"  ✓ {data['document_type'].title()} | {data['vendor']} | {data['date']} | ${data['amount']:.2f}")
+        review = needs_review(data["confidence"])
+        marker = "⚠" if review else "✓"
+        print(f"  {marker} {data['document_type'].title()} | {data['vendor']} | {data['date']} | ${data['amount']:.2f}")
+        if review:
+            print(f"    Needs review — confidence {data['confidence']:.2f} is below {REVIEW_CONFIDENCE_THRESHOLD}")
+
         meta = email_metadata.get(doc["filename"], {})
         new_results.append(
             {
@@ -219,6 +283,16 @@ def main(
                 "vendor": data["vendor"],
                 "date": data["date"],
                 "amount": data["amount"],
+                # currency/invoice_number/description are optional (V4) -
+                # Gemini returns null for a value it couldn't find, so
+                # "or \"\"" turns both a missing key and a null into a
+                # blank CSV cell instead of the literal text "None".
+                "currency": data.get("currency") or "",
+                "invoice_number": data.get("invoice_number") or "",
+                "description": data.get("description") or "",
+                "category": data["category"],
+                "confidence": data["confidence"],
+                "review_status": "needs_review" if review else "ok",
                 "email_sender": meta.get("email_sender", ""),
                 "email_subject": meta.get("email_subject", ""),
                 "email_received_at": meta.get("email_received_at", ""),
@@ -226,11 +300,14 @@ def main(
         )
         already_processed.add(doc["filename"])
         success_count += 1
+        if review:
+            needs_review_count += 1
 
     write_results(existing_results + new_results, output_path)
 
     print(f"\nComplete.")
     print(f"{success_count} processed successfully.")
+    print(f"{needs_review_count} need(s) review.")
     print(f"{skipped_count} skipped.")
     print(f"{failure_count} failed.")
     print(f"\nResults saved to: {output_path}")

@@ -80,15 +80,43 @@ The model classifies each document into one of a fixed set:
 
 ## Extracted fields
 
+Required (a document missing any of these fails validation):
+
 - `document_type` — one of the four types above
 - `vendor` — the company or person who issued the document
 - `date` — normalized to `YYYY-MM-DD`
 - `amount` — a numeric dollar amount
+- `category` — one of a controlled list (V4): `Software`, `Office Supplies`,
+  `Fuel`, `Travel`, `Meals`, `Utilities`, `Equipment`, `Materials`,
+  `Professional Services`, `Other`. The model must pick one of these — it
+  can't invent its own category.
+- `confidence` — a number from 0.0 to 1.0 for how confident the model is in
+  the extraction overall (V4)
 
-The model's output is never trusted blindly — every field is validated
-before a result is written to the CSV. Line items, tax breakdowns,
-addresses, account numbers, and similar details are intentionally **not**
-extracted; that's out of scope for this version.
+Optional (may be blank in the CSV if the document doesn't state them):
+
+- `currency` — a 3-letter code (e.g. `USD`); assumed `USD` if not stated
+- `invoice_number` — the invoice/receipt number, if present
+- `description` — a short summary of what the expense was for
+
+## Confidence & review status (V4)
+
+A `confidence` value is required and validated (must be a number from 0.0
+to 1.0 — anything else fails validation and isn't written to the CSV at
+all). Among *valid* confidence scores, one below `0.7` isn't trusted
+outright: the result is still written to the CSV, but its `review_status`
+column is set to `needs_review` instead of `ok`, and the console output
+flags it with `⚠` and a short explanation instead of `✓`. This is
+deliberately not silent — a low-confidence extraction is a real result you
+may want to double-check, not an error to hide or a value to quietly
+accept as ground truth. There's no automated workflow around the flag yet
+(no notifications, no separate review queue) — you just filter/sort the
+CSV by `review_status` yourself.
+
+The model's output is never trusted blindly — every required field is
+validated before a result is written to the CSV. Line items, tax
+breakdowns, addresses, account numbers, and similar details are
+intentionally **not** extracted; that's out of scope for this version.
 
 ## PDF support and limitations
 
@@ -285,13 +313,14 @@ Complete.
 `data/output/expenses.csv`:
 
 ```csv
-filename,document_type,vendor,date,amount,email_sender,email_subject,email_received_at
-invoice_001.pdf,invoice,ABC Supplies,2026-08-18,1847.29,billing@example.com,Invoice #1001,2026-08-18 09:00:00 UTC
+filename,document_type,vendor,date,amount,currency,invoice_number,description,category,confidence,review_status,email_sender,email_subject,email_received_at
+invoice_001.pdf,invoice,ABC Supplies,2026-08-18,1847.29,USD,1001,Cloud hosting,Software,0.95,ok,billing@example.com,Invoice #1001,2026-08-18 09:00:00 UTC
 ```
 
 A document processed the manual way (`python -m src.main`, no Gmail
-involved) produces the same CSV shape, just with the last three columns
-blank.
+involved) produces the same CSV shape, just with the email_* columns
+blank. `currency`/`invoice_number`/`description` are optional too — a
+document that doesn't state them gets blank values there as well.
 
 ## How to run tests
 
@@ -299,14 +328,19 @@ blank.
 pytest
 ```
 
-39 tests, all fully mocked — **no real Gmail connection, no real Gemini
+47 tests, all fully mocked — **no real Gmail connection, no real Gemini
 API calls, no network access, and no quota spent** to run the suite.
 Covers:
 
 - Reading TXT and PDF documents (including an unreadable file and a PDF
   with no extractable text).
-- Validation of every extracted field (document type, vendor, date,
-  amount — valid and invalid cases).
+- Validation of every extracted field, including the V4 fields (a
+  complete expense, missing optional fields, invalid category, invalid
+  confidence) alongside the original document type/vendor/date/amount
+  cases.
+- The review-status distinction (V4): high-confidence results marked
+  `ok`, low-but-valid confidence marked `needs_review` and still written
+  to the CSV, invalid confidence rejected outright.
 - JSON parsing of model responses, using a fake Gemini client.
 - CSV output, including the V3 email-metadata columns and their
   blank-when-absent default.

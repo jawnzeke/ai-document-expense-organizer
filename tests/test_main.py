@@ -3,7 +3,7 @@ import csv
 import json
 
 import main as m
-from main import extract_expense_data, extract_pdf_text, read_documents, validate_expense_data, write_results
+from main import extract_expense_data, extract_pdf_text, needs_review, read_documents, validate_expense_data, write_results
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -97,18 +97,38 @@ def test_read_documents_handles_txt_and_pdf_together():
 #
 # V2 note: the schema grew from {date, amount} to {document_type, vendor,
 # date, amount}, so every "rejects invalid X" test below now supplies valid
-# values for the other three fields to isolate the field under test —
-# otherwise it would trivially pass on "missing required fields" without
-# actually exercising the validation rule it's named for.
+# values for the other fields to isolate the field under test — otherwise
+# it would trivially pass on "missing required fields" without actually
+# exercising the validation rule it's named for.
+#
+# V4 note: the schema grew again with category/confidence (required) and
+# currency/invoice_number/description (optional). valid_data() deliberately
+# omits the three optional fields, so the existing
+# test_validate_accepts_valid_data below now also doubles as proof that a
+# response missing them is still valid.
 
 def valid_data(**overrides):
-    data = {"document_type": "invoice", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 1847.29}
+    data = {
+        "document_type": "invoice",
+        "vendor": "ABC Supplies",
+        "date": "2026-08-18",
+        "amount": 1847.29,
+        "category": "Software",
+        "confidence": 0.95,
+    }
     data.update(overrides)
     return data
 
 
 def test_validate_accepts_valid_data():
+    # Also demonstrates: a response missing the optional fields
+    # (currency/invoice_number/description) is still valid.
     assert validate_expense_data(valid_data()) is None
+
+
+def test_validate_accepts_complete_v4_expense():
+    complete = valid_data(currency="USD", invoice_number="INV-1001", description="Cloud hosting")
+    assert validate_expense_data(complete) is None
 
 
 def test_validate_rejects_none():
@@ -144,6 +164,38 @@ def test_validate_rejects_null_amount():
     assert validate_expense_data(valid_data(amount=None)) is not None
 
 
+def test_validate_rejects_invalid_category():
+    assert validate_expense_data(valid_data(category="Snacks")) is not None
+    assert validate_expense_data(valid_data(category=None)) is not None
+
+
+def test_validate_rejects_invalid_confidence():
+    assert validate_expense_data(valid_data(confidence="high")) is not None
+    assert validate_expense_data(valid_data(confidence=None)) is not None
+    assert validate_expense_data(valid_data(confidence=1.5)) is not None
+    assert validate_expense_data(valid_data(confidence=-0.1)) is not None
+
+
+# --- needs_review (V4 Phase 3) ---
+#
+# A confidence in this range is already *valid* (validate_expense_data
+# accepts it) - needs_review() is a separate, later classification of
+# "trust this outright" vs "flag it for a human to check."
+
+def test_needs_review_true_for_low_confidence():
+    assert needs_review(0.3) is True
+
+
+def test_needs_review_false_for_high_confidence():
+    assert needs_review(0.95) is False
+
+
+def test_needs_review_false_at_threshold_boundary():
+    # Exactly at the threshold counts as acceptable, not low - < not <=.
+    assert needs_review(m.REVIEW_CONFIDENCE_THRESHOLD) is False
+    assert needs_review(m.REVIEW_CONFIDENCE_THRESHOLD - 0.01) is True
+
+
 # --- extract_expense_data ---
 
 def test_extract_parses_valid_json_response():
@@ -174,13 +226,24 @@ def test_extract_response_contains_v2_schema_fields():
 
 # --- write_results ---
 #
-# V3 note: the schema grew again, from 5 columns to 8
+# V3 note: the schema grew from 5 columns to 8
 # (email_sender/email_subject/email_received_at, added in Phase 4 for
-# Gmail-sourced documents). write_results() uses row.get(column, "") so a
-# result dict without those keys - e.g. a plain V2 document processed by
-# hand, or a row read back from a CSV written before this change - still
-# writes fine, just with blank values for the new columns. The test below
-# covers both cases: one full row with email metadata, one without.
+# Gmail-sourced documents).
+# V4 note: the schema grew again, first to 13 columns
+# (currency/invoice_number/description/category/confidence between amount
+# and the email_* columns, Phase 1), then to 14 with review_status
+# (Phase 3). write_results() uses row.get(column, "") so a result dict
+# without some keys - e.g. a plain V2/V3 document, or a row read back from
+# a CSV written before this change - still writes fine, just with blank
+# values for the columns it doesn't have. The test below covers both
+# cases: one full row with everything, one minimal row.
+
+CSV_HEADER = [
+    "filename", "document_type", "vendor", "date", "amount",
+    "currency", "invoice_number", "description", "category", "confidence", "review_status",
+    "email_sender", "email_subject", "email_received_at",
+]
+
 
 def test_write_results_creates_expected_csv(tmp_path):
     output_path = tmp_path / "output" / "expenses.csv"
@@ -191,12 +254,19 @@ def test_write_results_creates_expected_csv(tmp_path):
             "vendor": "ABC Supplies",
             "date": "2026-08-18",
             "amount": 1847.29,
+            "currency": "USD",
+            "invoice_number": "INV-1001",
+            "description": "Cloud hosting",
+            "category": "Software",
+            "confidence": 0.95,
+            "review_status": "ok",
             "email_sender": "billing@example.com",
             "email_subject": "Invoice #1",
             "email_received_at": "2026-08-18 09:00:00 UTC",
         },
         {
-            # No email_* keys at all - simulates a plain V2 document.
+            # Only the original V1 fields - simulates a minimal/plain
+            # document with no V4 or V3 extras at all.
             "filename": "receipt_001.txt",
             "document_type": "receipt",
             "vendor": "Joe's Hardware",
@@ -210,15 +280,17 @@ def test_write_results_creates_expected_csv(tmp_path):
     with output_path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
 
-    assert rows[0] == [
-        "filename", "document_type", "vendor", "date", "amount",
-        "email_sender", "email_subject", "email_received_at",
-    ]
+    assert rows[0] == CSV_HEADER
     assert rows[1] == [
         "invoice_001.txt", "invoice", "ABC Supplies", "2026-08-18", "1847.29",
+        "USD", "INV-1001", "Cloud hosting", "Software", "0.95", "ok",
         "billing@example.com", "Invoice #1", "2026-08-18 09:00:00 UTC",
     ]
-    assert rows[2] == ["receipt_001.txt", "receipt", "Joe's Hardware", "2026-08-16", "42.5", "", "", ""]
+    assert rows[2] == [
+        "receipt_001.txt", "receipt", "Joe's Hardware", "2026-08-16", "42.5",
+        "", "", "", "", "", "",
+        "", "", "",
+    ]
 
 
 def test_write_results_handles_empty_list(tmp_path):
@@ -229,10 +301,7 @@ def test_write_results_handles_empty_list(tmp_path):
     with output_path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
 
-    assert rows == [[
-        "filename", "document_type", "vendor", "date", "amount",
-        "email_sender", "email_subject", "email_received_at",
-    ]]
+    assert rows == [CSV_HEADER]
 
 
 # --- main() integration (duplicate protection, error handling) ---
@@ -243,7 +312,14 @@ def test_write_results_handles_empty_list(tmp_path):
 # live Gemini API.
 
 VALID_RESPONSE = json.dumps(
-    {"document_type": "invoice", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 1847.29}
+    {
+        "document_type": "invoice",
+        "vendor": "ABC Supplies",
+        "date": "2026-08-18",
+        "amount": 1847.29,
+        "category": "Software",
+        "confidence": 0.95,
+    }
 )
 
 
@@ -328,3 +404,50 @@ def test_main_attaches_email_metadata_only_to_matching_filenames(tmp_path):
     assert rows["from_disk.txt"]["email_sender"] == ""
     assert rows["from_disk.txt"]["email_subject"] == ""
     assert rows["from_disk.txt"]["email_received_at"] == ""
+
+
+# --- main() + confidence/review_status (V4 Phase 3) ---
+#
+# A low-confidence result is still valid data (validate_expense_data
+# already accepts it - see test_validate_rejects_invalid_confidence above
+# for the genuinely-invalid case) but shouldn't be trusted the same as a
+# high-confidence one. It's still written to the CSV - just flagged.
+
+def test_main_marks_low_confidence_as_needs_review(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output_path = tmp_path / "expenses.csv"
+    (inbox / "doc.txt").write_text("Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8")
+    low_confidence_response = json.dumps(
+        {
+            "document_type": "invoice",
+            "vendor": "ABC Supplies",
+            "date": "2026-08-18",
+            "amount": 1847.29,
+            "category": "Software",
+            "confidence": 0.4,
+        }
+    )
+
+    m.main(inbox_dir=inbox, output_path=output_path, client=FakeClient(low_confidence_response))
+
+    with output_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    # still written - low confidence isn't rejected, just flagged
+    assert len(rows) == 1
+    assert rows[0]["review_status"] == "needs_review"
+
+
+def test_main_marks_high_confidence_as_ok(tmp_path):
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output_path = tmp_path / "expenses.csv"
+    (inbox / "doc.txt").write_text("Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8")
+
+    m.main(inbox_dir=inbox, output_path=output_path, client=FakeClient(VALID_RESPONSE))
+
+    with output_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert rows[0]["review_status"] == "ok"

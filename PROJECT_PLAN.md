@@ -1053,3 +1053,227 @@ didn't anticipate - bare sibling imports in `fetch_email.py` not resolving
 under `python -m src.fetch_email` - was a packaging/invocation detail, not
 an architecture problem, and was fixed with a single `sys.path` line
 without touching the import style or any other file.
+
+---
+
+# V4 Build Plan — Richer Expense Intelligence
+
+Tracking progress through the phases defined in the V4 spec
+(V4_Master.md / V4_Claude.md). Goal: evolve from a document-extraction
+pipeline into a more intelligent, reliable expense-processing system, on
+top of the existing, unmodified-where-possible V3 baseline.
+
+- [x] V4 Phase 1 — Expand Expense Data Model
+- [x] V4 Phase 2 — AI Expense Categorization (satisfied by Phase 1, see below)
+- [x] V4 Phase 3 — Confidence & Human Review
+- [ ] V4 Phase 4 — Improved Duplicate Detection
+- [ ] V4 Phase 5 — Tests, Cleanup & Documentation
+
+## V4 Phase 1 — Expand Expense Data Model
+
+**Status:** Complete
+
+Inspected the existing V3 repository first (per the phase's own
+instructions) before changing anything: Gemini extraction lives in
+`extract_expense_data()`, the schema is defined by `EXTRACTION_PROMPT`,
+validation in `validate_expense_data()`, and CSV output driven by a
+`CSV_COLUMNS` tuple in `write_results()` - all in `src/main.py`.
+
+Changes, all in `src/main.py`:
+
+- Added a `CATEGORIES` tuple (10 controlled values, `Other` as the
+  catch-all) - same pattern as the existing `DOCUMENT_TYPES` tuple.
+- Extended `EXTRACTION_PROMPT` to request 5 new fields: `currency`
+  (defaults to USD if unstated), `invoice_number`, `description`,
+  `category` (must be one of `CATEGORIES`), `confidence` (0.0-1.0).
+- Extended `validate_expense_data()`: `category` and `confidence` are now
+  **required** (category checked against `CATEGORIES`; confidence checked
+  numeric and in range 0.0-1.0). `currency`/`invoice_number`/`description`
+  are deliberately **not** required - a document that doesn't state them
+  (e.g. a receipt with no invoice number) is still valid. This mirrors the
+  spec's explicit "missing optional fields" test scenario.
+- `CSV_COLUMNS` grew from 8 to 13 columns: the 5 new fields inserted
+  between `amount` and the V3 `email_*` columns, keeping "expense data"
+  and "email metadata" grouped separately in the schema.
+- `main()`'s result-building now includes the 5 new fields, with a small
+  but important detail: `data.get("currency") or ""` (not just `.get(...,
+  "")`) for the three optional fields, so a JSON `null` from Gemini (a
+  missing key defaults differently than an explicit null) becomes a blank
+  CSV cell instead of the literal text `"None"`.
+- Did **not** touch `gmail_client.py` or `fetch_email.py` at all - V3's
+  Gmail layer needed no changes, exactly as expected since it has no
+  knowledge of the expense schema.
+
+Tests (`tests/test_main.py`, `tests/test_fetch_email.py`):
+
+- `valid_data()` (the shared test helper) now includes `category`/
+  `confidence` by default but deliberately omits the optional fields - so
+  the existing `test_validate_accepts_valid_data` now doubles as proof
+  that missing optional fields are fine, without adding a redundant test.
+- Added `test_validate_accepts_complete_v4_expense` (all 9 fields),
+  `test_validate_rejects_invalid_category`, and
+  `test_validate_rejects_invalid_confidence` (non-numeric, missing,
+  >1.0, <0.0) - covering exactly the phase's requested test scenarios.
+- Updated `VALID_RESPONSE` (`test_main.py`) and the equivalent canned
+  Gemini JSON in `test_fetch_email.py` to include `category`/`confidence`
+  - required now, so every test relying on a "successful" mocked
+  extraction needed this or it would start failing validation instead.
+- Updated both `write_results` CSV tests for the 13-column schema,
+  keeping the existing "one full row, one minimal row" pattern to prove
+  both the new fields and their blank-when-absent behavior.
+- Added assertions to `test_fetch_email.py`'s full-chain integration test
+  confirming `category`/`confidence` survive Gmail → download → Gemini →
+  CSV, not just the original 4 fields.
+- Left `test_extract_response_contains_v2_schema_fields` untouched - it
+  tests `extract_expense_data()`'s generic JSON round-tripping, not the
+  V4 schema requirements enforced by `validate_expense_data()`, so it's
+  still accurate as a narrower test of different behavior.
+
+Verified:
+
+- Full suite: **42/42 passing** (39 before this phase, +3 new tests; no
+  existing test was deleted, and none needed to change behavior beyond
+  the canned-response/CSV-column updates above).
+- Additional offline end-to-end check (mocked Gemini client, not part of
+  the committed test suite) running three documents through `main()` in
+  one batch: a complete record (all 5 new fields populated correctly in
+  the CSV), a record missing the 3 optional fields (correctly accepted,
+  blank cells - not the text "None" - confirming the `or ""` fix works),
+  and a record with an invalid category (correctly rejected with `✗
+  Invalid category: 'Snacks'`, never written to the CSV). Ran against a
+  temp directory, not the real `data/` folders.
+- No secrets or personal data introduced - only `src/main.py`,
+  `tests/test_main.py`, `tests/test_fetch_email.py`, `README.md`, and
+  this file changed.
+
+### Files changed
+
+- `src/main.py`
+- `tests/test_main.py`
+- `tests/test_fetch_email.py`
+- `README.md` (targeted: "Extracted fields" section, the CSV example, and
+  the test count/description in "How to run tests" - not a full rewrite,
+  per the phase's own instruction)
+- `PROJECT_PLAN.md` (this section)
+
+### What Phase 1 now does
+
+The extraction schema, validation, and CSV output all understand the
+richer V4 expense model (`currency`, `invoice_number`, `description`,
+`category`, `confidence`) on top of every existing V3 field and
+capability (TXT/PDF reading, Gmail attachment intake, Gmail metadata,
+both layers of duplicate protection, error handling) - all of which
+continue to work completely unchanged. Not yet implemented (by design,
+deferred to later phases): any special handling based on the confidence
+*value* (e.g. a review-needed state), and category assignment isn't yet
+its own dedicated AI-classification step - `category` is just one more
+field in the same single extraction call for now.
+
+## V4 Phase 2 — AI Expense Categorization
+
+**Status:** Satisfied by Phase 1 — confirmed with the user, no new code
+
+Before starting Phase 2, compared its description in `V4_Master.md`
+("Have Gemini classify expenses into a controlled category list...
+Validate the returned category... Add tests using mocked Gemini
+responses... Do not introduce unrelated features") against what Phase 1
+actually built. They're the same thing: `EXTRACTION_PROMPT` already asks
+Gemini to pick from the 10 controlled categories, `validate_expense_data()`
+already rejects anything outside that list, and
+`test_validate_rejects_invalid_category` plus the full-chain mocked test
+in `tests/test_fetch_email.py` already cover it. This happened because
+Phase 1's actual detailed instructions (`V4_Claude.md`) included
+`category` as a required Phase 1 field, even though `V4_Master.md`'s
+roadmap describes it as Phase 2's job.
+
+Rather than inventing new scope to make this phase "do something" (which
+would risk violating "do not introduce unrelated features" / "do not
+implement future phases early"), flagged the overlap to the user directly.
+They confirmed: treat Phase 2 as satisfied by Phase 1's existing work, no
+new code, move on to Phase 3. (The one deferred idea from Phase 1's own
+notes - splitting categorization into its own dedicated Gemini call
+instead of bundling it into the single extraction request - was offered
+as an option but not chosen, since nothing in the spec actually requires
+it.)
+
+## V4 Phase 3 — Confidence & Human Review
+
+**Status:** Complete
+
+Phase 1 already added `confidence` and validated it's a number in
+0.0-1.0. The genuinely new piece for this phase, per `V4_Master.md`:
+"establish a review-needed state for low-confidence results" and "do not
+silently accept questionable AI output" - i.e. a distinction *within*
+already-valid confidence scores between "trust this" and "flag this,"
+which didn't exist yet.
+
+Changes, all in `src/main.py`:
+
+- Added `REVIEW_CONFIDENCE_THRESHOLD = 0.7` and a small pure function
+  `needs_review(confidence) -> bool` (`confidence < THRESHOLD`) - kept
+  separate from `validate_expense_data()` on purpose, since it's a
+  different concern: validation asks "is this structurally valid data?",
+  `needs_review()` asks "should a human double-check this?" A confidence
+  of exactly 0.7 counts as acceptable, not low (`<`, not `<=`).
+- Added a `review_status` CSV column (14th column, right after
+  `confidence`) - `"ok"` or `"needs_review"`. This is distinct from
+  rejection: an *invalid* confidence (non-numeric or outside 0.0-1.0)
+  still fails validation and is never written to the CSV at all, exactly
+  as Phase 1 already did. A *low but valid* confidence is written, just
+  flagged - satisfying "do not silently accept" without discarding data
+  that's still probably useful.
+- `main()`'s console output now prints `⚠` instead of `✓` for a
+  needs-review result, with a one-line explanation
+  ("Needs review — confidence 0.35 is below 0.7"), and the final summary
+  gained a `N need(s) review.` line alongside the existing
+  processed/skipped/failed counts. A needs-review result still counts
+  toward "processed successfully" (it was successfully extracted and
+  written), with the review count shown as additional, overlapping
+  visibility - not a separate mutually-exclusive bucket.
+- Did not touch `gmail_client.py` or `fetch_email.py` - no Gmail-layer
+  changes needed.
+
+Tests (`tests/test_main.py`):
+
+- 3 new unit tests for `needs_review()`: low confidence → `True`, high
+  confidence → `False`, and the exact-threshold boundary → `False`
+  (confirms `<` semantics, not `<=`).
+- Updated `CSV_HEADER` and both `write_results` CSV tests for the
+  14-column schema.
+- 2 new `main()`-level integration tests: a low-confidence (but valid)
+  response is still written to the CSV with `review_status=needs_review`;
+  a high-confidence response gets `review_status=ok`.
+
+Verified:
+
+- Full suite: **47/47 passing** (42 before this phase, +5 new: 3 unit +
+  2 integration).
+- Additional offline console-output check (mocked, temp directory) with
+  three documents in one batch - high confidence, low confidence, and
+  invalid confidence together - confirmed all three paths behave
+  correctly at once: `✓ ... ok` / `⚠ ... needs_review` (with the
+  explanation line) / `✗ Confidence out of range: 1.5` (rejected, not
+  written). Summary line correctly read "2 processed successfully. 1
+  need(s) review. 0 skipped. 1 failed."
+- Confirmed the real `data/inbox/`/`data/output/expenses.csv` were
+  untouched throughout.
+
+### Files changed
+
+- `src/main.py`
+- `tests/test_main.py`
+- `README.md` (new "Confidence & review status" section, updated
+  "Extracted fields," CSV example, and test count - targeted, not a full
+  rewrite)
+- `PROJECT_PLAN.md` (this section, plus the Phase 2 note above)
+
+### What Phase 3 now does
+
+Every extraction still goes through the same single Gemini call and the
+same validation as before, but a low-confidence (yet structurally valid)
+result is no longer treated identically to a high-confidence one: it's
+written to the CSV - not discarded - with `review_status=needs_review`
+and a visible console flag, so a human can filter and check it later. The
+workflow stays simple and local, per the spec: no notifications, no
+separate review queue, no UI - just a column in the same CSV V1 already
+established as the output format.
