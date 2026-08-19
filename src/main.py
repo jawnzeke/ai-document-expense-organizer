@@ -161,6 +161,56 @@ def needs_review(confidence: float) -> bool:
     return confidence < REVIEW_CONFIDENCE_THRESHOLD
 
 
+def is_duplicate_expense(candidate: dict, existing: dict) -> bool:
+    """Whether candidate and existing represent the same real-world
+    expense (V4 Phase 4) - a second duplicate-detection layer on top of
+    the existing filename-based (V2) and Gmail message/attachment-ID-based
+    (V3) checks, which catches the same expense arriving under two
+    different filenames (e.g. downloaded twice with different names).
+
+    Matching is exact, not fuzzy, on purpose: vendor (case/whitespace
+    normalized only) + date + amount must always match. If BOTH records
+    have a non-empty invoice_number, it must match too - this is what
+    lets two legitimately different expenses with the same vendor/date/
+    amount but different invoice numbers be correctly told apart, instead
+    of one being incorrectly discarded as a duplicate.
+    """
+    def vendor_of(row):
+        return str(row.get("vendor", "")).strip().lower()
+
+    def date_of(row):
+        return str(row.get("date", "")).strip()
+
+    def amount_of(row):
+        return round(float(row.get("amount") or 0), 2)
+
+    def invoice_number_of(row):
+        return str(row.get("invoice_number") or "").strip().lower()
+
+    if (vendor_of(candidate), date_of(candidate), amount_of(candidate)) != (
+        vendor_of(existing),
+        date_of(existing),
+        amount_of(existing),
+    ):
+        return False
+
+    candidate_invoice = invoice_number_of(candidate)
+    existing_invoice = invoice_number_of(existing)
+    if candidate_invoice and existing_invoice:
+        return candidate_invoice == existing_invoice
+
+    return True
+
+
+def find_duplicate_expense(candidate: dict, existing_rows: list[dict]) -> dict | None:
+    """Return the first row in existing_rows that's the same expense as
+    candidate (per is_duplicate_expense), or None if there's no match."""
+    for row in existing_rows:
+        if is_duplicate_expense(candidate, row):
+            return row
+    return None
+
+
 def read_existing_results(output_path: Path = OUTPUT_PATH) -> list[dict]:
     """Read previously written rows from the CSV, if it exists.
 
@@ -237,6 +287,7 @@ def main(
     new_results = []
     success_count = 0
     needs_review_count = 0
+    duplicate_expense_count = 0
     skipped_count = 0
     failure_count = 0
 
@@ -267,6 +318,13 @@ def main(
         if error:
             print(f"  ✗ {error}")
             failure_count += 1
+            continue
+
+        candidate = {"vendor": data["vendor"], "date": data["date"], "amount": data["amount"], "invoice_number": data.get("invoice_number")}
+        duplicate_of = find_duplicate_expense(candidate, existing_results + new_results)
+        if duplicate_of:
+            print(f"  ⚠ Duplicate expense — skipped (matches {duplicate_of['filename']})")
+            duplicate_expense_count += 1
             continue
 
         review = needs_review(data["confidence"])
@@ -308,6 +366,7 @@ def main(
     print(f"\nComplete.")
     print(f"{success_count} processed successfully.")
     print(f"{needs_review_count} need(s) review.")
+    print(f"{duplicate_expense_count} duplicate expense(s) detected.")
     print(f"{skipped_count} skipped.")
     print(f"{failure_count} failed.")
     print(f"\nResults saved to: {output_path}")

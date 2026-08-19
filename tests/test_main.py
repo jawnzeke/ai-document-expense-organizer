@@ -3,7 +3,16 @@ import csv
 import json
 
 import main as m
-from main import extract_expense_data, extract_pdf_text, needs_review, read_documents, validate_expense_data, write_results
+from main import (
+    extract_expense_data,
+    extract_pdf_text,
+    find_duplicate_expense,
+    is_duplicate_expense,
+    needs_review,
+    read_documents,
+    validate_expense_data,
+    write_results,
+)
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -196,6 +205,76 @@ def test_needs_review_false_at_threshold_boundary():
     assert needs_review(m.REVIEW_CONFIDENCE_THRESHOLD - 0.01) is True
 
 
+# --- is_duplicate_expense / find_duplicate_expense (V4 Phase 4) ---
+#
+# This is a second, independent duplicate-detection layer on top of the
+# existing filename-based (V2) and Gmail-ID-based (V3) checks - it catches
+# the same real-world expense arriving under two different filenames.
+# Matching is deliberately exact, not fuzzy: vendor/date/amount always
+# have to match, and invoice_number is only used to further narrow the
+# match when *both* sides have one - which is what lets two genuinely
+# different expenses that happen to share vendor/date/amount be told
+# apart when they have different invoice numbers.
+
+def expense(**overrides):
+    data = {"vendor": "ABC Supplies", "date": "2026-08-18", "amount": 1847.29, "invoice_number": None}
+    data.update(overrides)
+    return data
+
+
+def test_is_duplicate_expense_true_for_identical_vendor_date_amount():
+    assert is_duplicate_expense(expense(), expense()) is True
+
+
+def test_is_duplicate_expense_false_for_different_vendor():
+    assert is_duplicate_expense(expense(), expense(vendor="XYZ Services")) is False
+
+
+def test_is_duplicate_expense_false_for_different_date():
+    assert is_duplicate_expense(expense(), expense(date="2026-08-19")) is False
+
+
+def test_is_duplicate_expense_false_for_different_amount():
+    assert is_duplicate_expense(expense(), expense(amount=99.99)) is False
+
+
+def test_is_duplicate_expense_vendor_match_is_case_and_whitespace_insensitive():
+    assert is_duplicate_expense(expense(), expense(vendor="  abc supplies  ")) is True
+
+
+def test_is_duplicate_expense_true_when_invoice_numbers_match():
+    a = expense(invoice_number="INV-1001")
+    b = expense(invoice_number="inv-1001")  # case-insensitive
+    assert is_duplicate_expense(a, b) is True
+
+
+def test_is_duplicate_expense_false_when_invoice_numbers_differ():
+    # Same vendor/date/amount, but different invoice numbers - the spec's
+    # "legitimate similar-but-different expenses" case: two real, distinct
+    # expenses that happen to share vendor/date/amount must NOT be
+    # incorrectly discarded as duplicates.
+    a = expense(invoice_number="INV-1001")
+    b = expense(invoice_number="INV-1002")
+    assert is_duplicate_expense(a, b) is False
+
+
+def test_is_duplicate_expense_falls_back_to_vendor_date_amount_when_invoice_number_missing_on_one_side():
+    a = expense(invoice_number="INV-1001")
+    b = expense(invoice_number=None)
+    assert is_duplicate_expense(a, b) is True
+
+
+def test_find_duplicate_expense_returns_matching_row():
+    existing_rows = [expense(vendor="Other Co"), expense(invoice_number="INV-1001")]
+    match = find_duplicate_expense(expense(invoice_number="INV-1001"), existing_rows)
+    assert match == existing_rows[1]
+
+
+def test_find_duplicate_expense_returns_none_when_no_match():
+    existing_rows = [expense(vendor="Other Co")]
+    assert find_duplicate_expense(expense(), existing_rows) is None
+
+
 # --- extract_expense_data ---
 
 def test_extract_parses_valid_json_response():
@@ -369,14 +448,20 @@ def test_main_attaches_email_metadata_only_to_matching_filenames(tmp_path):
     """email_metadata (V3/Phase 4) is optional and keyed by filename - a
     document with a matching entry gets it attached to its CSV row; a
     document processed in the same run with no entry (e.g. dropped into
-    data/inbox/ by hand) just gets blank email columns, same as plain V2."""
+    data/inbox/ by hand) just gets blank email columns, same as plain V2.
+
+    V4 note: the two documents must be *different* expenses (distinct
+    vendor/amount below), not just different filenames - otherwise
+    Phase 4's expense-identity duplicate detection would correctly treat
+    the second as a duplicate of the first and skip it entirely, which
+    would break this test's actual point (email metadata is per-filename)."""
     inbox = tmp_path / "inbox"
     inbox.mkdir()
     output_path = tmp_path / "expenses.csv"
-    (inbox / "from_email.txt").write_text(
-        "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
-    )
     (inbox / "from_disk.txt").write_text(
+        "Invoice from XYZ Services dated August 16, 2026 for $99.99.", encoding="utf-8"
+    )
+    (inbox / "from_email.txt").write_text(
         "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
     )
     email_metadata = {
@@ -386,11 +471,29 @@ def test_main_attaches_email_metadata_only_to_matching_filenames(tmp_path):
             "email_received_at": "2026-08-18 09:00:00 UTC",
         }
     }
+    # read_documents() sorts alphabetically, so from_disk.txt is sent first.
+    responses = [
+        json.dumps(
+            {
+                "document_type": "invoice", "vendor": "XYZ Services", "date": "2026-08-16",
+                "amount": 99.99, "category": "Other", "confidence": 0.9,
+            }
+        ),
+        VALID_RESPONSE,
+    ]
+
+    class SequentialModels:
+        def generate_content(self, model, contents, config=None):
+            return FakeResponse(responses.pop(0))
+
+    class SequentialClient:
+        def __init__(self):
+            self.models = SequentialModels()
 
     m.main(
         inbox_dir=inbox,
         output_path=output_path,
-        client=FakeClient(VALID_RESPONSE),
+        client=SequentialClient(),
         email_metadata=email_metadata,
     )
 
@@ -451,3 +554,95 @@ def test_main_marks_high_confidence_as_ok(tmp_path):
         rows = list(csv.DictReader(f))
 
     assert rows[0]["review_status"] == "ok"
+
+
+# --- main() + expense-identity duplicate detection (V4 Phase 4) ---
+
+def test_main_skips_true_duplicate_expense_under_a_different_filename(tmp_path):
+    """The same real-world expense, saved under two different filenames
+    (e.g. downloaded twice with different names) - filename-based dedup
+    alone wouldn't catch this since the filenames differ; expense-identity
+    dedup should."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output_path = tmp_path / "expenses.csv"
+    (inbox / "invoice_copy_1.txt").write_text(
+        "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
+    )
+    (inbox / "invoice_copy_2.txt").write_text(
+        "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
+    )
+
+    m.main(inbox_dir=inbox, output_path=output_path, client=FakeClient(VALID_RESPONSE))
+
+    with output_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 1
+    assert rows[0]["filename"] == "invoice_copy_1.txt"  # processed first, alphabetically
+
+
+def test_main_keeps_legitimate_similar_but_different_expenses(tmp_path):
+    """Two real, distinct expenses that happen to share vendor/date/amount
+    but have different invoice numbers must both be kept - this is the
+    spec's explicit "avoid discarding legitimate expenses" scenario."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output_path = tmp_path / "expenses.csv"
+    (inbox / "receipt_a.txt").write_text("Receipt A", encoding="utf-8")
+    (inbox / "receipt_b.txt").write_text("Receipt B", encoding="utf-8")
+
+    responses = [
+        json.dumps(
+            {
+                "document_type": "receipt", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 50.00,
+                "invoice_number": "INV-1001", "category": "Office Supplies", "confidence": 0.9,
+            }
+        ),
+        json.dumps(
+            {
+                "document_type": "receipt", "vendor": "ABC Supplies", "date": "2026-08-18", "amount": 50.00,
+                "invoice_number": "INV-1002", "category": "Office Supplies", "confidence": 0.9,
+            }
+        ),
+    ]
+
+    class SequentialModels:
+        def generate_content(self, model, contents, config=None):
+            return FakeResponse(responses.pop(0))
+
+    class SequentialClient:
+        def __init__(self):
+            self.models = SequentialModels()
+
+    m.main(inbox_dir=inbox, output_path=output_path, client=SequentialClient())
+
+    with output_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 2
+    assert {row["invoice_number"] for row in rows} == {"INV-1001", "INV-1002"}
+
+
+def test_main_detects_duplicate_against_existing_csv_across_separate_runs(tmp_path):
+    """The duplicate check must also catch a match against rows already
+    written on a *previous* run, not just within the same batch."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    output_path = tmp_path / "expenses.csv"
+    (inbox / "invoice_001.txt").write_text(
+        "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
+    )
+
+    m.main(inbox_dir=inbox, output_path=output_path, client=FakeClient(VALID_RESPONSE))
+
+    # A different file, same underlying expense, arrives on a later run.
+    (inbox / "invoice_001_copy.txt").write_text(
+        "Invoice from ABC Supplies dated August 18, 2026 for $1,847.29.", encoding="utf-8"
+    )
+    m.main(inbox_dir=inbox, output_path=output_path, client=FakeClient(VALID_RESPONSE))
+
+    with output_path.open(newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    assert len(rows) == 1

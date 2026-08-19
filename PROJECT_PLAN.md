@@ -1066,8 +1066,10 @@ top of the existing, unmodified-where-possible V3 baseline.
 - [x] V4 Phase 1 — Expand Expense Data Model
 - [x] V4 Phase 2 — AI Expense Categorization (satisfied by Phase 1, see below)
 - [x] V4 Phase 3 — Confidence & Human Review
-- [ ] V4 Phase 4 — Improved Duplicate Detection
-- [ ] V4 Phase 5 — Tests, Cleanup & Documentation
+- [x] V4 Phase 4 — Improved Duplicate Detection
+- [x] V4 Phase 5 — Tests, Cleanup & Documentation
+
+**V4 is complete.**
 
 ## V4 Phase 1 — Expand Expense Data Model
 
@@ -1277,3 +1279,206 @@ and a visible console flag, so a human can filter and check it later. The
 workflow stays simple and local, per the spec: no notifications, no
 separate review queue, no UI - just a column in the same CSV V1 already
 established as the output format.
+
+## V4 Phase 4 — Improved Duplicate Detection
+
+**Status:** Complete
+
+The existing two duplicate-protection layers (V2 filename-based, V3
+Gmail message/attachment-ID-based) both key on *file identity*, not
+*expense identity* - neither would catch the same real-world expense
+arriving under two different filenames (re-downloaded with a different
+name, saved twice by hand, etc.). This phase adds that third, independent
+layer, per the spec: "Consider vendor + date + amount + invoice number
+when available. Avoid aggressive fuzzy matching."
+
+Changes, all in `src/main.py` (`gmail_client.py`/`fetch_email.py`
+untouched - no Gmail-layer changes needed, and the existing filename/
+Gmail-ID layers are unmodified):
+
+- `is_duplicate_expense(candidate, existing)` - the core comparison.
+  Vendor (case/whitespace-normalized only - not fuzzy), date, and amount
+  always have to match exactly. `invoice_number` is used to *narrow*
+  the match, not just strengthen it: if **both** records have a non-empty
+  invoice number, it must also match, or they're **not** considered
+  duplicates even if vendor/date/amount are identical. This is what
+  correctly distinguishes the spec's "legitimate similar-but-different
+  expenses" case (e.g. two separate purchases from the same vendor on the
+  same day for the same amount, with different invoice/receipt numbers)
+  from an actual duplicate. If either side lacks an invoice number, the
+  check falls back to vendor+date+amount alone - the best available
+  signal, per "when available" in the spec.
+- `find_duplicate_expense(candidate, existing_rows)` - a thin wrapper
+  that checks a candidate against a list of rows (existing CSV rows *and*
+  rows already added earlier in the same run) and returns the first
+  match, or `None`.
+- `main()` now runs this check right after a document passes validation,
+  before it's added to the results: a match is reported as `⚠ Duplicate
+  expense — skipped (matches <filename>)`, counted in a new
+  `duplicate_expense_count`, and the document is not written. It does
+  *not* get added to the filename-based `already_processed` set (same
+  treatment as a validation failure) - if it's still in `data/inbox/` on
+  a later run, it'll be checked again and correctly skipped again, since
+  the original match is still in the CSV.
+- Final summary gained a `N duplicate expense(s) detected.` line.
+
+Tests (`tests/test_main.py`, now 60 total, +13 for this phase):
+
+- 10 unit tests for `is_duplicate_expense()`/`find_duplicate_expense()`:
+  identical vendor/date/amount matches; different vendor/date/amount each
+  independently don't; vendor matching is case/whitespace-insensitive;
+  matching invoice numbers confirm a duplicate; **different** invoice
+  numbers correctly prevent a false-positive match; a missing invoice
+  number on one side falls back to vendor+date+amount; the "find in a
+  list" wrapper returns the right row or `None`.
+- 3 `main()`-level integration tests: a true duplicate under a different
+  filename is skipped; two legitimate similar-but-different expenses
+  (same vendor/date/amount, different invoice numbers) are both kept; and
+  a duplicate is correctly caught against rows written on a **previous**
+  run, not just within the same batch.
+- **Existing test fixed, not just updated:**
+  `test_main_attaches_email_metadata_only_to_matching_filenames` (from V3
+  Phase 4) used two files with *identical* expense content as a
+  convenience for testing per-filename email metadata - Phase 4's new
+  dedup correctly started treating the second as a duplicate and skipping
+  it, which broke the test's original assumption that both get written.
+  Fixed by giving the two files genuinely different expense data (a
+  sequential fake client returning different canned responses per call),
+  with a comment explaining why. This is a legitimate, expected fixture
+  update caused by an intentional behavior change, not a regression.
+
+Verified:
+
+- Full suite: **60/60 passing** (47 before this phase, +13 new, 1 existing
+  test's fixture fixed for the reason above, 0 unexplained failures).
+- Additional offline console-output check (mocked, temp directory, 3
+  documents in one batch): an original expense, a true duplicate of it
+  under a different filename, and a legitimate different expense sharing
+  vendor/date/amount but with a different invoice number. Confirmed all
+  three behaved correctly in one run - the CSV ended up with exactly the
+  original and the legitimate-different expense, not the duplicate.
+- Confirmed the real `data/inbox/`/`data/output/expenses.csv` were
+  untouched throughout.
+
+### Files changed
+
+- `src/main.py`
+- `tests/test_main.py`
+- `README.md` (expanded "Duplicate handling" to a third layer, updated
+  test count - targeted, not a full rewrite)
+- `PROJECT_PLAN.md` (this section)
+
+### What Phase 4 now does
+
+Three independent, complementary duplicate-protection layers now exist:
+filename-based (V2, catches a reprocessed file), Gmail-ID-based (V3,
+catches a re-scanned email before any download happens), and
+expense-identity-based (V4, catches the same real expense under a
+*different* filename). None of them replaced or weakened another - they
+each guard a different failure mode. Matching stays exact and
+conservative throughout, per the spec's explicit "avoid aggressive fuzzy
+matching that could incorrectly discard legitimate expenses."
+
+## V4 Phase 5 — Tests, Cleanup & Documentation
+
+**Status:** Complete
+
+### Tests
+
+- Full suite: **60/60 passing**, confirmed with `pytest -v` immediately
+  before starting this phase.
+- Every V3 test from before V4 started is still present and still passing
+  - none were deleted. Where V4's schema changes required a test to be
+  *updated* (canned Gemini responses gaining `category`/`confidence`,
+  CSV column-count assertions), each change was made deliberately and
+  explained inline at the time (documented per-phase above), never
+  silently patched to "make it pass."
+- One pre-existing test (`test_main_attaches_email_metadata_only_to_matching_filenames`,
+  originally V3) needed a genuine fixture fix in Phase 4, not just an
+  assertion update: it happened to use two documents with identical
+  expense content, which V4's new expense-identity dedup correctly started
+  treating as a duplicate. Fixed by giving the two documents distinct
+  expense data, with a comment explaining why - a deliberate behavior
+  change surfacing a latent assumption in an old test, exactly the kind
+  of update the spec anticipates ("update if a deliberate behavior change
+  requires it").
+
+### Security / cleanup audit
+
+Went beyond a working-tree check this time, since the repository now has
+real git history (the user has been committing/pushing independently -
+confirmed via `git log`, which shows commits I never made, consistent
+with never having run `git commit` per every phase's explicit
+instruction):
+
+- `git ls-files` confirms `.env`, `credentials.json`, `token.json`, and
+  `gmail_state.json` are **not** tracked - only the intended files are.
+- `git log --all --oneline -- <path>` for each of those four files
+  returned **no results** - they have never been committed at any point
+  in history, not just currently absent.
+- `git log --all -p | grep` for the actual secret value patterns (API key
+  prefix, OAuth client secret prefix, OAuth token prefix) across every
+  commit's full diff: **zero matches**.
+- Same check for the real personal-data reference ("Adventure Aquarium",
+  the real name/email from the Phase 6/7 V3 incident) across
+  `PROJECT_PLAN.md`'s full history: **zero matches** - the redaction
+  happened before any of these commits existed.
+- `data/inbox/` currently holds only the fictional test-dataset files (one
+  spot-checked directly via `pypdf` to confirm its content is the
+  authored fictional text, not something else); `data/output/expenses.csv`
+  is header-only, no data rows.
+- No stray/unnecessary files found in a full project sweep.
+
+### Documentation
+
+- **README.md**: this phase went beyond the "targeted edit" approach used
+  in Phases 1-4 and did a full consistency pass, since several real
+  inaccuracies had accumulated from incremental per-phase edits:
+  - "Current limitations" still claimed "extracts exactly four fields"
+    (stale since Phase 1 - the real count is nine) and described only two
+    duplicate-detection layers (stale since Phase 4).
+  - Both example console outputs were missing the `need(s) review.` and
+    `duplicate expense(s) detected.` summary lines `main()` has printed
+    unconditionally since Phases 3 and 4.
+  - "Future possibilities" still listed "extract currency" as a future
+    idea, even though V4 Phase 1 already extracts it.
+  All were corrected. Also added: a full "V1 → V2 → V3 → V4" section
+  entry, an updated workflow diagram reflecting the fuller extraction
+  schema/second dedup layer/review status, and a new bullet list under
+  "Current limitations" specifically about exact-vs-fuzzy duplicate
+  matching's tradeoffs (a genuine limitation worth being explicit about,
+  not just an implementation detail).
+- **PROJECT_PLAN.md**: updated throughout every phase as it happened;
+  this is the final consolidation pass.
+
+### V4 Definition of Done (cross-checking `V4_Master.md`'s stated goal)
+
+> "V4 should evolve the project from a document extraction pipeline into
+> a more intelligent and reliable expense-processing system."
+
+- **Richer data model** (Phase 1): 5 new fields, controlled category list
+  - done, tested, live-verified via mocked end-to-end runs.
+- **AI categorization** (Phase 2): already satisfied by Phase 1's actual
+  detailed instructions; confirmed with the user rather than inventing
+  new scope.
+- **Confidence & review** (Phase 3): low-confidence results are no longer
+  silently trusted - flagged, not discarded, workflow stays local/simple
+  (a CSV column, nothing more) exactly as the spec asked.
+- **Improved duplicate detection** (Phase 4): a third, expense-identity
+  layer added without weakening the existing two; explicitly avoids
+  aggressive/fuzzy matching, verified against both the "true duplicate"
+  and "legitimate similar-but-different" scenarios the spec named.
+- **Tests, cleanup, documentation** (Phase 5, this section): 60/60
+  passing, zero secrets/personal data anywhere in the repo or its full
+  git history, documentation brought back into agreement with what the
+  code actually does.
+
+Every V3 capability (TXT/PDF reading, Gmail intake, Gmail metadata, both
+original duplicate-protection layers, Gemini extraction, validation, CSV
+output, error handling) continues to work completely unchanged - V4 only
+ever *added* to `src/main.py`'s data model and validation, and never
+touched `gmail_client.py` or `fetch_email.py` at all across all five
+phases.
+
+No commits were made by the assistant during any V4 phase, per explicit
+instruction in both `V4_Master.md` and each phase's own report.

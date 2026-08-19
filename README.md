@@ -8,19 +8,21 @@ passes validation to a CSV file.
 ## Why this exists
 
 This is a portfolio project built to practice combining an LLM API with
-plain Python, growing in three stages: reading files in more than one
-format and prompting a model for structured output (V1/V2), then
-automating where the documents come from in the first place (V3) without
-touching any of the document-processing logic that was already working.
-It's intentionally small in scope — see [Limitations](#current-limitations)
-below.
+plain Python, growing in four stages: reading files in more than one
+format and prompting a model for structured output (V1/V2), automating
+where the documents come from in the first place (V3), and then making
+the extracted data itself richer and more trustworthy — more fields, a
+controlled category list, a confidence-based review flag, and smarter
+duplicate detection (V4) — all without rewriting the document-processing
+logic that was already working. It's intentionally small in scope — see
+[Limitations](#current-limitations) below.
 
 **Note on provider:** the original spec for this project called for the
 Claude API. Partway through development it was switched to the **Gemini
 API** (`google-genai` SDK) instead — the workflow and code structure are
 the same either way, just pointed at a different model provider.
 
-## V1 → V2 → V3
+## V1 → V2 → V3 → V4
 
 - **V1** read `.txt` files only and extracted just a date and amount.
 - **V2** added text-based **PDF** support, a richer extraction schema
@@ -34,6 +36,14 @@ the same either way, just pointed at a different model provider.
   intentional additions to `src/main.py` made this possible: an optional
   `email_metadata` parameter on `main()`, and three new CSV columns.
   Everything else in `main.py` is exactly as V2 left it.
+- **V4** made the extracted data itself richer and more trustworthy,
+  without changing how documents get into the pipeline (Gmail intake and
+  manual drop-in both still work exactly as V3 left them): five new
+  fields (`currency`, `invoice_number`, `description`, `category`,
+  `confidence`), a controlled category list, a `review_status` flag for
+  low-confidence results instead of trusting every extraction equally,
+  and a second, content-based duplicate check (vendor + date + amount +
+  invoice number) on top of V2/V3's filename- and Gmail-ID-based checks.
 
 ## How the workflow works
 
@@ -52,7 +62,8 @@ the same either way, just pointed at a different model provider.
                      (PDF text extracted with pypdf)
                                       |
                                       v
-              Gemini extracts {document_type, vendor, date, amount}
+    Gemini extracts {document_type, vendor, date, amount, currency,
+       invoice_number, description, category, confidence}
                                       |
                                       v
                           Python validates the result
@@ -61,8 +72,12 @@ the same either way, just pointed at a different model provider.
                     Already in the CSV (by filename)? -> skip
                                       |
                                       v
+              Same vendor+date+amount(+invoice #) already in CSV? -> skip
+                                      |
+                                      v
                 Valid, new results -> appended to data/output/expenses.csv
                 (+ email sender/subject/received-at, if it came from Gmail)
+                (+ review_status: "ok" or "needs_review", if confidence < 0.7)
 ```
 
 Each document is processed independently. If one document fails (bad
@@ -139,7 +154,7 @@ blank values for those columns; the CSV schema is the same either way.
 
 ## Duplicate handling
 
-There are two independent layers of duplicate protection, at two different
+There are three independent layers of duplicate protection, at different
 points in the pipeline:
 
 1. **CSV/filename-based (V2):** the output CSV accumulates across runs
@@ -158,6 +173,20 @@ points in the pipeline:
    downloaded — this is the correct layer to prevent wasted Gmail/Gemini
    calls, since two unrelated Gmail attachments could coincidentally share
    a filename, which the CSV-layer check alone couldn't distinguish.
+3. **Expense-identity-based (V4):** the two layers above only catch a
+   duplicate *file* — they don't catch the same real-world expense
+   arriving under two different filenames (e.g. downloaded twice with
+   different names, or the same receipt saved twice by hand). After a
+   successful extraction, its `vendor` + `date` + `amount` are compared
+   against every row already in the CSV (from this run or a previous
+   one). A match is reported as `⚠ Duplicate expense — skipped (matches
+   <filename>)` and not written. Matching is **exact, not fuzzy** — trivial
+   case/whitespace differences in vendor name are ignored, but nothing
+   more approximate than that. If **both** the new and existing record
+   have an `invoice_number`, it must also match; this is what correctly
+   keeps two *legitimately different* expenses that happen to share
+   vendor/date/amount (e.g. two separate purchases from the same vendor on
+   the same day for the same total) from being wrongly discarded.
 
 ## Requirements
 
@@ -287,6 +316,8 @@ Processing: invoice_001.pdf
 
 Complete.
 1 processed successfully.
+0 need(s) review.
+0 duplicate expense(s) detected.
 0 skipped.
 0 failed.
 
@@ -306,6 +337,8 @@ Found 0 document(s).
 
 Complete.
 0 processed successfully.
+0 need(s) review.
+0 duplicate expense(s) detected.
 0 skipped.
 0 failed.
 ```
@@ -328,7 +361,7 @@ document that doesn't state them gets blank values there as well.
 pytest
 ```
 
-47 tests, all fully mocked — **no real Gmail connection, no real Gemini
+60 tests, all fully mocked — **no real Gmail connection, no real Gemini
 API calls, no network access, and no quota spent** to run the suite.
 Covers:
 
@@ -341,6 +374,10 @@ Covers:
 - The review-status distinction (V4): high-confidence results marked
   `ok`, low-but-valid confidence marked `needs_review` and still written
   to the CSV, invalid confidence rejected outright.
+- Expense-identity duplicate detection (V4): a true duplicate under a
+  different filename is skipped (including across two separate runs), and
+  legitimate similar-but-different expenses (same vendor/date/amount,
+  different invoice numbers) are correctly kept, not discarded.
 - JSON parsing of model responses, using a fake Gemini client.
 - CSV output, including the V3 email-metadata columns and their
   blank-when-absent default.
@@ -368,12 +405,22 @@ intended outcome for each one.
 
 - PDF support is text-based only — scanned/image-only PDFs are not
   supported (no OCR).
-- Extracts exactly four fields: document type, vendor, date, and amount.
-  No line items, tax breakdowns, addresses, or account numbers.
-- Document type is limited to `invoice`, `receipt`, `statement`, `other`.
-- Duplicate protection is filename-based (CSV layer) and message/
-  attachment-ID-based (Gmail layer) — neither is content-hash based, so a
-  renamed duplicate file dropped in by hand wouldn't be caught.
+- Extracts nine fields (document type, vendor, date, amount, currency,
+  invoice number, description, category, confidence). No line items, tax
+  breakdowns, addresses, or account numbers.
+- Document type is limited to `invoice`, `receipt`, `statement`, `other`;
+  category is limited to the 10-value controlled list.
+- A low-confidence result is flagged (`review_status=needs_review`) but
+  nothing happens automatically beyond that — no notifications, no
+  separate review queue, no way to mark it reviewed. You check the CSV.
+- Three duplicate-protection layers exist (filename, Gmail message/
+  attachment ID, expense identity), but all three use **exact** matching,
+  not fuzzy/similarity matching. A genuinely different expense that
+  happens to collide on vendor+date+amount+invoice-number (rare, but
+  possible) would be incorrectly treated as a duplicate; conversely, a
+  vendor name with a typo or reformatting between two documents (e.g.
+  "ABC Supplies" vs "A.B.C. Supplies Inc.") would *not* be caught, since
+  that's a values judgment call, not exact-matching's job.
 - Gmail is the only supported email provider (no Outlook, IMAP, etc.),
   using a simple `has:attachment` search — no AI email classification.
 - No database — output is a single CSV file.
@@ -404,8 +451,13 @@ since that's genuinely where you're meant to put real files to process.)
 ## Future possibilities
 
 - OCR support for scanned/image PDFs.
-- Extract additional fields (line items, tax, currency).
-- Content-hash-based duplicate detection instead of filename/ID-based.
+- Extract additional fields (line items, tax breakdowns, addresses).
+- An actual review workflow around `review_status=needs_review` results
+  (notifications, a way to mark something reviewed) instead of just a
+  CSV column to filter by.
+- Smarter (but still deliberately non-aggressive) duplicate matching —
+  e.g. fuzzy vendor-name matching — without risking false positives on
+  legitimately different expenses.
 - A simple web UI.
 - Scheduled/background checking instead of manual `fetch_email` runs.
 - Additional email providers (Outlook, IMAP).
@@ -424,7 +476,7 @@ ai-document-expense-organizer/
 ├── gmail_state.json   # created automatically to track downloaded attachments - gitignored
 │
 ├── src/
-│   ├── main.py           # V1/V2: document reading, extraction, validation, CSV
+│   ├── main.py           # V1/V2/V4: reading, extraction, validation, dedup, CSV
 │   ├── gmail_client.py   # V3: Gmail auth, message/attachment discovery, download, dedup
 │   └── fetch_email.py    # V3: the only file that wires gmail_client.py + main.py together
 │
@@ -435,7 +487,7 @@ ai-document-expense-organizer/
 │
 └── tests/
     ├── conftest.py
-    ├── test_main.py          # V1/V2 pipeline
+    ├── test_main.py          # V1/V2/V4: pipeline, validation, review status, dedup
     ├── test_gmail_client.py  # V3 Gmail layer - uses a fake Gmail service, no real Gmail needed
     ├── test_fetch_email.py   # V3 full-chain integration, fully mocked
     └── fixtures/  # mock TXT and PDF documents used in tests/manual demos
